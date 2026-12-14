@@ -10,6 +10,7 @@ jobs:
 
     env:
       ALL_SECRETS: ${{ toJson(secrets) }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       RUNNER_TAG: ubuntu-latest
 
     steps:
