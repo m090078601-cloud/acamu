@@ -12,15 +12,15 @@ URL = "https://asiafilm.org/4/24edad31287f25fa4cbdc8fb4aab51a7"
 SHOT_DIR = "screenshots"
 RESULTS_FILE = "results.json"
 WAIT_AFTER_GOTO_MS = 15000
-GOTO_TIMEOUT_MS = 30000
-CONCURRENCY = 3
+GOTO_TIMEOUT_MS = 25000
+SESSION_HARD_TIMEOUT_S = 75
+CONCURRENCY = 1
 RUNNER_TAG = os.getenv("RUNNER_TAG", os.name)
 
 os.makedirs(SHOT_DIR, exist_ok=True)
 
 
 def parse_proxy_url(raw_proxy: str, scheme: str = "http") -> str:
-    """Convert host:port:user:pass (or a ready URL) into a proxy URL."""
     raw = raw_proxy.strip()
     if "://" in raw:
         return raw
@@ -34,7 +34,6 @@ def parse_proxy_url(raw_proxy: str, scheme: str = "http") -> str:
 
 
 def to_playwright_proxy(proxy_url: str) -> dict[str, str]:
-    """Convert a proxy URL into Playwright/Camoufox proxy dict."""
     parsed = urlparse(proxy_url)
     if not parsed.hostname or not parsed.port:
         raise ValueError(f"Invalid proxy URL: {proxy_url}")
@@ -82,7 +81,6 @@ def get_dynamic_proxies() -> list[dict[str, str]]:
 
 
 async def smooth_scroll(page):
-    """Scroll down and back up smoothly after the initial wait."""
     total_height = await page.evaluate(
         "() => Math.max(document.body?.scrollHeight || 0, document.documentElement?.scrollHeight || 0)"
     )
@@ -112,138 +110,115 @@ async def inspect_browser(page):
             devicePixelRatio: devicePixelRatio
         })"""
     )
-
-    fingerprint = await page.evaluate(
-        """async () => {
-            const gl = document.createElement('canvas').getContext('webgl');
-            const debug = gl?.getExtension('WEBGL_debug_renderer_info');
-
-            let uaData = null;
-            if (navigator.userAgentData) {
-                uaData = await navigator.userAgentData.getHighEntropyValues([
-                    'platform',
-                    'platformVersion',
-                    'architecture',
-                    'bitness',
-                    'model',
-                    'fullVersionList'
-                ]);
-            }
-
-            return {
-                userAgent: navigator.userAgent,
-                platform: navigator.platform,
-                userAgentData: uaData,
-                language: navigator.language,
-                languages: navigator.languages,
-                timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-                hardwareConcurrency: navigator.hardwareConcurrency,
-                deviceMemory: navigator.deviceMemory,
-                maxTouchPoints: navigator.maxTouchPoints,
-                webglVendor: debug ? gl.getParameter(debug.UNMASKED_VENDOR_WEBGL) : null,
-                webglRenderer: debug ? gl.getParameter(debug.UNMASKED_RENDERER_WEBGL) : null
-            };
-        }"""
-    )
-
     print("Browser Environment:", info, flush=True)
-    print("Browser Fingerprint:", fingerprint, flush=True)
 
 
-async def run_one_proxy(
-    idx: int,
-    total: int,
-    p: dict[str, str],
-    sem: asyncio.Semaphore,
-) -> dict:
-    async with sem:
-        host_port = p["url"].split("@")[-1]
-        safe_host = host_port.replace(":", "_")
-        shot_path = os.path.join(SHOT_DIR, f"session_{idx:02d}_{safe_host}.png")
-        session_start = time.monotonic()
-        hops: list[str] = []
-        main_status: int | str = "N/A"
-        context = None
+async def _execute_session(idx: int, total: int, p: dict[str, str]) -> dict:
+    host_port = p["url"].split("@")[-1]
+    safe_host = host_port.replace(":", "_")
+    shot_path = os.path.join(SHOT_DIR, f"session_{idx:02d}_{safe_host}.png")
+    session_start = time.monotonic()
+    hops: list[str] = []
+    main_status: int | str = "N/A"
+    context = None
 
-        print(
-            f"\n--- Session {idx}/{total}: {host_port} ({p['label']}) ---",
-            flush=True,
+    proxy_cfg = to_playwright_proxy(p["url"])
+    print(f"[{idx}/{total}] Launching AsyncCamoufox with {host_port}...", flush=True)
+
+    async with AsyncCamoufox(
+        headless=True,
+        os="macos",
+        geoip=True,
+        proxy=proxy_cfg,
+        i_know_what_im_doing=True,
+    ) as browser:
+        print(f"[{idx}/{total}] Browser ready; creating context...", flush=True)
+        context = await browser.new_context(ignore_https_errors=True)
+        page = await context.new_page()
+
+        def handle_response(resp):
+            nonlocal main_status
+            if resp.frame == page.main_frame and resp.request.resource_type == "document":
+                main_status = resp.status
+
+        page.on("response", handle_response)
+        page.on(
+            "framenavigated",
+            lambda frame: hops.append(frame.url) if frame == page.main_frame else None,
         )
 
+        print(f"[{idx}/{total}] Navigating to {URL}...", flush=True)
+        await page.goto(URL, wait_until="domcontentloaded", timeout=GOTO_TIMEOUT_MS)
+
+        print(f"[{idx}/{total}] Loaded ({main_status}); waiting {WAIT_AFTER_GOTO_MS}ms...", flush=True)
+        await page.wait_for_timeout(WAIT_AFTER_GOTO_MS)
+
+        print(f"[{idx}/{total}] Scrolling...", flush=True)
+        await smooth_scroll(page)
+        await inspect_browser(page)
+
+        html_content = await page.content()
+        title_text = (await page.title() or "").strip()
+        final_url = page.url
+        duration = round(time.monotonic() - session_start, 2)
+        saved = os.path.exists(shot_path)
+
+        return {
+            "session": idx,
+            "runner": RUNNER_TAG,
+            "proxy": host_port,
+            "location": p["label"],
+            "status": main_status,
+            "final_url": final_url,
+            "title": title_text,
+            "html_len": len(html_content),
+            "hops": hops,
+            "screenshot": shot_path if saved else None,
+            "elapsed_s": duration,
+        }
+
+
+async def run_one_proxy(idx: int, total: int, p: dict[str, str], sem: asyncio.Semaphore) -> dict:
+    async with sem:
+        host_port = p["url"].split("@")[-1]
+        session_start = time.monotonic()
+        print(f"\n--- Session {idx}/{total}: {host_port} ({p['label']}) ---", flush=True)
+
         try:
-            proxy_cfg = to_playwright_proxy(p["url"])
+            row = await asyncio.wait_for(
+                _execute_session(idx, total, p),
+                timeout=SESSION_HARD_TIMEOUT_S,
+            )
+            print(
+                f"[{idx}/{total}] Done in {row['elapsed_s']}s | "
+                f"Status: {row['status']} | "
+                f"Final URL: {row['final_url']} | "
+                f"HTML: {row['html_len']} chars",
+                flush=True,
+            )
+            return row
 
-            async with AsyncCamoufox(
-                headless=True,
-                os="macos",
-                geoip=True,
-                proxy=proxy_cfg,
-                i_know_what_im_doing=True,
-            ) as browser:
-                context = await browser.new_context(ignore_https_errors=True)
-                page = await context.new_page()
-
-                def handle_response(resp):
-                    nonlocal main_status
-                    if (
-                        resp.frame == page.main_frame
-                        and resp.request.resource_type == "document"
-                    ):
-                        main_status = resp.status
-
-                page.on("response", handle_response)
-                page.on(
-                    "framenavigated",
-                    lambda frame: hops.append(frame.url)
-                    if frame == page.main_frame
-                    else None,
-                )
-
-                await page.goto(
-                    URL,
-                    wait_until="domcontentloaded",
-                    timeout=GOTO_TIMEOUT_MS,
-                )
-                await page.wait_for_timeout(WAIT_AFTER_GOTO_MS)
-                await smooth_scroll(page)
-                await inspect_browser(page)
-
-                # Uncomment if you want screenshots saved:
-                # await page.screenshot(path=shot_path, full_page=True)
-                # print("Screenshot saved:", shot_path, flush=True)
-
-                html_content = await page.content()
-                title_text = (await page.title() or "").strip()
-                final_url = page.url
-                duration = round(time.monotonic() - session_start, 2)
-                saved = os.path.exists(shot_path)
-
-                row = {
-                    "session": idx,
-                    "runner": RUNNER_TAG,
-                    "proxy": host_port,
-                    "location": p["label"],
-                    "status": main_status,
-                    "final_url": final_url,
-                    "title": title_text,
-                    "html_len": len(html_content),
-                    "hops": hops,
-                    "screenshot": shot_path if saved else None,
-                    "elapsed_s": duration,
-                }
-
-                print(
-                    f"Done in {duration}s | "
-                    f"Status: {row['status']} | "
-                    f"Final URL: {row['final_url']} | "
-                    f"HTML: {row['html_len']} chars",
-                    flush=True,
-                )
-                return row
+        except asyncio.TimeoutError:
+            duration = round(time.monotonic() - session_start, 2)
+            print(f"[{idx}/{total}] HARD TIMEOUT after {duration}s on {host_port}", flush=True)
+            return {
+                "session": idx,
+                "runner": RUNNER_TAG,
+                "proxy": host_port,
+                "location": p["label"],
+                "status": "TIMEOUT",
+                "final_url": None,
+                "title": f"Hard timeout after {SESSION_HARD_TIMEOUT_S}s",
+                "html_len": 0,
+                "hops": [],
+                "screenshot": None,
+                "elapsed_s": duration,
+            }
 
         except Exception as exc:
             duration = round(time.monotonic() - session_start, 2)
-            row = {
+            print(f"[{idx}/{total}] Failed in {duration}s | Error: {exc}", flush=True)
+            return {
                 "session": idx,
                 "runner": RUNNER_TAG,
                 "proxy": host_port,
@@ -252,22 +227,10 @@ async def run_one_proxy(
                 "final_url": None,
                 "title": str(exc)[:120],
                 "html_len": 0,
-                "hops": hops,
+                "hops": [],
                 "screenshot": None,
                 "elapsed_s": duration,
             }
-            print(
-                f"Failed in {duration}s | Error: {exc}",
-                flush=True,
-            )
-            return row
-
-        finally:
-            if context is not None:
-                try:
-                    await context.close()
-                except Exception:
-                    pass
 
 
 async def main():
@@ -287,14 +250,13 @@ async def main():
     with open(RESULTS_FILE, "w", encoding="utf-8") as f:
         json.dump(results, f, indent=2)
 
-    ok_count = sum(1 for r in results if r["status"] != "ERROR")
+    ok_count = sum(1 for r in results if r["status"] not in ("ERROR", "TIMEOUT"))
     total_s = round(time.monotonic() - start_all, 2)
 
     print(
         f"\n========== SUMMARY: {ok_count}/{len(results)} OK in {total_s}s ==========",
         flush=True,
     )
-    print("\n========== FINAL RESULTS ==========", flush=True)
     for result in results:
         print(result, flush=True)
 
